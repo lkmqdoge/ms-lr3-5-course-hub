@@ -1,0 +1,33 @@
+<Solution>
+  <Folder Name="/services/" />
+  <Folder Name="/services/catalog/">
+    <Project Path="services/catalog/CourseHub.Catalog/CourseHub.Catalog.csproj" />
+  </Folder>
+  <Folder Name="/services/enrollment/">
+    <Project Path="services/enrollment/CourseHub.Enrollment/CourseHub.Enrollment.csproj" />
+  </Folder>
+  <Folder Name="/services/event-bus/">
+    <Project Path="services/event-bus/CourseHub.EventBus/CourseHub.EventBus.csproj" />
+  </Folder>
+  <Folder Name="/services/gateway/">
+    <Project Path="services/gateway/CourseHub.Gateway/CourseHub.Gateway.csproj" />
+  </Folder>
+  <Folder Name="/services/learning/">
+    <Project Path="services/learning/CourseHub.Learning/CourseHub.Learning.csproj" />
+  </Folder>
+  <Folder Name="/services/media/">
+    <Project Path="services/media/CourseHub.Media/CourseHub.Media.csproj" />
+  </Folder>
+  <Folder Name="/services/notification/">
+    <Project Path="services/notification/CourseHub.Notification/CourseHub.Notification.csproj" />
+  </Folder>
+  <Folder Name="/services/payment/">
+    <Project Path="services/payment/CourseHub.Payment/CourseHub.Payment.csproj" />
+  </Folder>
+  <Folder Name="/services/shared/">
+    <Project Path="services/shared/CourseHub.Shared/CourseHub.Shared.csproj" />
+  </Folder>
+  <Folder Name="/services/tests/">
+    <Project Path="services/tests/CourseHub.Tests/CourseHub.Tests.csproj" />
+  </Folder>
+</Solution>
