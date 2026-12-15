@@ -1,0 +1,267 @@
+openapi: 3.1.0
+info:
+  title: payment-service
+  version: 1.0.0
+  description: >-
+    Платежи и возвраты через внешний платёжный шлюз. Критичный сервис, нужен строгий
+    аудит и отдельный контур безопасности.
+
+    Владеет данными: Платёж, Возврат, Транзакция шлюза (идентификатор операции во
+    внешней системе).
+
+    Публикует события `payment.completed`, `payment.failed`, `payment.refunded`
+    (топик `payments`, ключ `enrollmentId`) через transactional outbox.
+
+    Принимает команды `payment.refund.requested`, `payment.cancel.requested`
+    (топик `payment-commands`, издатель — enrollment; схемы лежат в
+    api/enrollment-service.yaml — у файла издателя).
+
+    Все ответы дублируются в аудит-журнал; операции идемпотентны по `Idempotency-Key`.
+    Внутренние эндпоинты помечены тегом `internal` и недоступны снаружи через Gateway.
+servers:
+  - url: http://payment-service:8080
+    description: Внутренний адрес (service-to-service), снаружи через Gateway недоступен
+tags:
+  - name: internal
+    description: Синхронные вызовы других сервисов (enrollment-service)
+  - name: webhook
+    description: Приём callbacks от внешнего платёжного шлюза
+paths:
+  /internal/v1/payments:
+    post:
+      tags: [internal]
+      summary: Создать платёж, получить ссылку на оплату
+      description: >-
+        Вызывается enrollment-service в саге покупки с `Idempotency-Key = enrollmentId`:
+        повтор при таймауте не создаёт второй платёж и возвращает существующий.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, format: uuid }
+          description: Идемпотентность создания платежа (enrollmentId)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePaymentRequest' }
+            example:
+              enrollmentId: 'e41b9c20-5f7a-4d3e-8b12-0a6c9d4e7f55'
+              studentId: '5b0e8d3a-92c1-4f67-a8d4-3c7e1f2b9a06'
+              courseId: 'c1a7e5f2-3b64-4d0e-9a11-6f2d8b0c7e31'
+              amount: 4990.00
+              currency: RUB
+      responses:
+        '201':
+          description: >-
+            Платёж создан (PENDING), шлюз вернул ссылку на оплату.
+            Если платёж с таким Idempotency-Key уже существует — возвращается он же.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+        '400':
+          description: Некорректная сумма или валюта
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: Платёж с таким enrollmentId уже существует в другом статусе
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '502':
+          description: Платёжный шлюз недоступен или отклонил создание сессии
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /webhooks/payment-gateway:
+    post:
+      tags: [webhook]
+      summary: Вебхук платёжного шлюза
+      description: >-
+        Callback шлюза об результате операции: оплата прошла, отклонена или возврат
+        выполнен. По вебхуку payment фиксирует транзакцию шлюза и публикует
+        соответствующее событие (`payment.completed` / `payment.failed` /
+        `payment.refunded`). Дубли вебхука обрабатываются идемпотентно по
+        `gatewayTransactionId`.
+      security: []
+      parameters:
+        - in: header
+          name: X-Gateway-Signature
+          required: true
+          schema: { type: string }
+          description: HMAC-подпись тела вебхука секретом шлюза
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GatewayWebhook' }
+            example:
+              gatewayTransactionId: 'gw-tx-88123'
+              operation: CHARGE
+              status: SUCCEEDED
+              paymentId: 'd4c1a7e0-1f2b-4c3d-8e5f-6a7b8c9d0e1f'
+              amount: 4990.00
+              currency: RUB
+      responses:
+        '200':
+          description: Вебхук принят
+        '400':
+          description: Неверная подпись или некорректное тело
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+components:
+  schemas:
+    CreatePaymentRequest:
+      type: object
+      required: [enrollmentId, studentId, courseId, amount, currency]
+      properties:
+        enrollmentId: { type: string, format: uuid }
+        studentId: { type: string, format: uuid }
+        courseId: { type: string, format: uuid }
+        amount: { type: number, exclusiveMinimum: 0 }
+        currency: { type: string, example: RUB }
+    GatewayOperation:
+      type: string
+      enum: [CHARGE, REFUND, CANCEL]
+    GatewayWebhook:
+      type: object
+      required: [gatewayTransactionId, operation, status, paymentId, amount, currency]
+      properties:
+        gatewayTransactionId: { type: string, description: Идентификатор операции во внешней системе }
+        operation: { $ref: '#/components/schemas/GatewayOperation' }
+        status:
+          type: string
+          enum: [SUCCEEDED, FAILED]
+        paymentId: { type: string, format: uuid }
+        amount: { type: number }
+        currency: { type: string, example: RUB }
+        failureReason: { type: string }
+    PaymentStatus:
+      type: string
+      enum: [PENDING, COMPLETED, FAILED, CANCELLED, REFUND_PENDING, REFUNDED]
+    Payment:
+      type: object
+      description: Платёж; сумма, статус и ссылка на оплату
+      required: [id, enrollmentId, status, amount, currency, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        enrollmentId: { type: string, format: uuid }
+        studentId: { type: string, format: uuid }
+        courseId: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/PaymentStatus' }
+        amount: { type: number }
+        currency: { type: string, example: RUB }
+        paymentUrl: { type: string, format: uri, description: Ссылка на оплату у шлюза }
+        gatewayTransactionId: { type: string }
+        createdAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time }
+    Refund:
+      type: object
+      required: [id, paymentId, enrollmentId, amount, currency, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        paymentId: { type: string, format: uuid }
+        enrollmentId: { type: string, format: uuid }
+        amount: { type: number }
+        currency: { type: string, example: RUB }
+        status:
+          type: string
+          enum: [PENDING, COMPLETED, FAILED]
+        gatewayTransactionId: { type: string }
+        reason:
+          type: string
+          enum: [REFUND_REQUESTED, EXPIRED_WITH_PAYMENT]
+        createdAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time }
+    Problem:
+      type: object
+      description: Единая модель ошибок (RFC 9457)
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        traceId: { type: string }
+    EventEnvelope:
+      type: object
+      description: >-
+        Общая структура сообщения Kafka. Схемы событий издателя лежат в этом файле.
+        Обработчики идемпотентны по eventId, повторная доставка — с экспоненциальной
+        задержкой, после исчерпания попыток — DLQ (`payments.dlq`).
+      required: [eventId, eventType, schemaVersion, correlationId, occurredAt, payload]
+      properties:
+        eventId: { type: string, format: uuid }
+        eventType: { type: string, example: payment.completed }
+        schemaVersion: { type: integer, example: 1 }
+        correlationId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        payload: { type: object, additionalProperties: true }
+    PaymentCompletedEvent:
+      type: object
+      description: >-
+        Событие `payment.completed`, топик `payments`, ключ `enrollmentId`.
+        Подписчики: enrollment (ACTIVE + enrollment.activated), notification.
+        Если зачисление уже EXPIRED, enrollment доступ не выдаёт и отправляет
+        `payment.refund.requested` (сбой 3 саги).
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [payment.completed] }
+            payload:
+              type: object
+              required: [paymentId, enrollmentId, amount, currency, completedAt]
+              properties:
+                paymentId: { type: string, format: uuid }
+                enrollmentId: { type: string, format: uuid }
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                amount: { type: number }
+                currency: { type: string, example: RUB }
+                gatewayTransactionId: { type: string }
+                completedAt: { type: string, format: date-time }
+    PaymentFailedEvent:
+      type: object
+      description: >-
+        Событие `payment.failed`, топик `payments`, ключ `enrollmentId`.
+        Подписчики: enrollment (PENDING_PAYMENT → CANCELLED), notification (письмо).
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [payment.failed] }
+            payload:
+              type: object
+              required: [paymentId, enrollmentId, failedAt]
+              properties:
+                paymentId: { type: string, format: uuid }
+                enrollmentId: { type: string, format: uuid }
+                studentId: { type: string, format: uuid }
+                amount: { type: number }
+                currency: { type: string, example: RUB }
+                reason: { type: string }
+                failedAt: { type: string, format: date-time }
+    PaymentRefundedEvent:
+      type: object
+      description: >-
+        Событие `payment.refunded`, топик `payments`, ключ `enrollmentId`.
+        Подписчик: enrollment (REFUND_PENDING → REFUNDED → enrollment.revoked).
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [payment.refunded] }
+            payload:
+              type: object
+              required: [refundId, paymentId, enrollmentId, amount, refundedAt]
+              properties:
+                refundId: { type: string, format: uuid }
+                paymentId: { type: string, format: uuid }
+                enrollmentId: { type: string, format: uuid }
+                amount: { type: number }
+                currency: { type: string, example: RUB }
+                gatewayTransactionId: { type: string }
+                refundedAt: { type: string, format: date-time }

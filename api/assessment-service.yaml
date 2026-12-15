@@ -1,0 +1,288 @@
+openapi: 3.1.0
+info:
+  title: assessment-service
+  version: 1.0.0
+  description: >-
+    Тесты, попытки, приём и проверка практических работ. Пики перед дедлайнами,
+    загрузка файлов. Другой профиль нагрузки и другая роль пользователя (автор
+    проверяет), логика оценивания растёт независимо.
+
+    Владеет данными: Тест, Попытка, Работа (связи тест → вопрос → попытка, PostgreSQL).
+
+    Публикует события `assessment.passed`, `submission.graded` (топик `assessments`,
+    ключ `studentId`) через transactional outbox; подписан на `course.published`
+    (копия структуры тестов и заданий).
+servers:
+  - url: https://api.coursehub.local/assessment
+    description: Через API Gateway
+tags:
+  - name: public
+    description: Эндпоинты для клиентов через Gateway (роли student и author)
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/tests/{id}/attempts:
+    post:
+      tags: [public]
+      summary: Пройти тест (создать попытку)
+      description: >-
+        Студент отправляет ответы на вопросы теста. Сервис считает баллы, сравнивает
+        с проходным баллом и публикует `assessment.passed`, если тест сдан.
+        Попытка сохраняется вместе с ответами и баллами.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid }, description: testId }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateAttemptRequest' }
+            example:
+              courseId: 'c1a7e5f2-3b64-4d0e-9a11-6f2d8b0c7e31'
+              answers:
+                - questionId: 'a1b2c3d4-0000-4000-8000-000000000001'
+                  selectedOptionIds: ['b1b2c3d4-0000-4000-8000-000000000001']
+                - questionId: 'a1b2c3d4-0000-4000-8000-000000000002'
+                  selectedOptionIds:
+                    - 'b1b2c3d4-0000-4000-8000-000000000003'
+                    - 'b1b2c3d4-0000-4000-8000-000000000004'
+      responses:
+        '201':
+          description: Попытка засчитана, возвращены баллы и результат
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Attempt' }
+        '403':
+          description: Нет активного зачисления на курс
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: Тест не найден
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: >-
+            Исчерпан лимит попыток или предыдущая попытка ещё проверяется
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /api/v1/submissions:
+    post:
+      tags: [public]
+      summary: Отправить практическую работу
+      description: >-
+        Студент загружает файл работы (MinIO, выдача по подписанным ссылкам с TTL).
+        Работа получает статус SUBMITTED и попадает в очередь на проверку автору.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: '#/components/schemas/CreateSubmissionRequest' }
+      responses:
+        '201':
+          description: Работа принята
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Submission' }
+        '403':
+          description: Нет активного зачисления на курс
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '413':
+          description: Файл превышает допустимый размер
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '415':
+          description: Недопустимый тип файла
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /api/v1/submissions/{id}/grade:
+    post:
+      tags: [public]
+      summary: Проверить работу (роль author)
+      description: >-
+        Автор оценивает работу студента и даёт обратную связь. Публикуется
+        `submission.graded`; подписчики — learning и notification.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid }, description: submissionId }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GradeSubmissionRequest' }
+            example:
+              grade: PASSED
+              score: 92
+              feedback: 'Отличная работа, но в пункте 3 не учтён edge case'
+      responses:
+        '200':
+          description: Работа проверена
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Submission' }
+        '403':
+          description: Проверять работы может только автор курса
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: Работа не найдена
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: Работа уже проверена
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT из Keycloak, роли student / author / admin
+  schemas:
+    CreateAttemptRequest:
+      type: object
+      required: [courseId, answers]
+      properties:
+        courseId: { type: string, format: uuid, description: Курс, к которому относится тест }
+        answers:
+          type: array
+          items:
+            type: object
+            required: [questionId, selectedOptionIds]
+            properties:
+              questionId: { type: string, format: uuid }
+              selectedOptionIds:
+                type: array
+                items: { type: string, format: uuid }
+    Attempt:
+      type: object
+      description: Попытка — ответы и баллы
+      required: [id, testId, courseId, studentId, score, maxScore, passingScore, passed, submittedAt]
+      properties:
+        id: { type: string, format: uuid }
+        testId: { type: string, format: uuid }
+        courseId: { type: string, format: uuid }
+        studentId: { type: string, format: uuid }
+        score: { type: number }
+        maxScore: { type: number }
+        passingScore: { type: number, description: Проходной балл теста }
+        passed: { type: boolean }
+        submittedAt: { type: string, format: date-time }
+    CreateSubmissionRequest:
+      type: object
+      required: [courseId, assignmentTitle, file]
+      properties:
+        courseId: { type: string, format: uuid }
+        assignmentTitle: { type: string, description: Название практического задания }
+        comment: { type: string, description: Комментарий студента к работе }
+        file:
+          type: string
+          format: binary
+          description: Файл работы; хранится в MinIO
+    GradeSubmissionRequest:
+      type: object
+      required: [grade]
+      properties:
+        grade:
+          type: string
+          enum: [PASSED, REJECTED]
+        score: { type: number, minimum: 0, maximum: 100 }
+        feedback: { type: string, description: Обратная связь автора }
+    Submission:
+      type: object
+      description: Работа — файл студента и оценка автора
+      required: [id, courseId, studentId, status, submittedAt]
+      properties:
+        id: { type: string, format: uuid }
+        courseId: { type: string, format: uuid }
+        studentId: { type: string, format: uuid }
+        assignmentTitle: { type: string }
+        fileUrl:
+          type: string
+          format: uri
+          description: Подписанная ссылка на файл в MinIO с TTL
+        status:
+          type: string
+          enum: [SUBMITTED, GRADED]
+        grade:
+          type: string
+          enum: [PASSED, REJECTED]
+        score: { type: number }
+        feedback: { type: string }
+        submittedAt: { type: string, format: date-time }
+        gradedAt: { type: string, format: date-time }
+    Problem:
+      type: object
+      description: Единая модель ошибок (RFC 9457)
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        traceId: { type: string }
+    EventEnvelope:
+      type: object
+      description: >-
+        Общая структура сообщения Kafka. Схемы событий издателя лежат в этом файле.
+        Обработчики идемпотентны по eventId, повторная доставка — с экспоненциальной
+        задержкой, после исчерпания попыток — DLQ (`assessments.dlq`).
+      required: [eventId, eventType, schemaVersion, correlationId, occurredAt, payload]
+      properties:
+        eventId: { type: string, format: uuid }
+        eventType: { type: string, example: assessment.passed }
+        schemaVersion: { type: integer, example: 1 }
+        correlationId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        payload: { type: object, additionalProperties: true }
+    AssessmentPassedEvent:
+      type: object
+      description: >-
+        Событие `assessment.passed`, топик `assessments`, ключ `studentId`.
+        Подписчик: learning (засчитать тест).
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [assessment.passed] }
+            payload:
+              type: object
+              required: [attemptId, studentId, courseId, testId, passedAt]
+              properties:
+                attemptId: { type: string, format: uuid }
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                testId: { type: string, format: uuid }
+                score: { type: number }
+                passedAt: { type: string, format: date-time }
+    SubmissionGradedEvent:
+      type: object
+      description: >-
+        Событие `submission.graded`, топик `assessments`, ключ `studentId`.
+        Подписчики: learning, notification.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [submission.graded] }
+            payload:
+              type: object
+              required: [submissionId, studentId, courseId, grade, gradedAt]
+              properties:
+                submissionId: { type: string, format: uuid }
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                grade:
+                  type: string
+                  enum: [PASSED, REJECTED]
+                score: { type: number }
+                feedback: { type: string }
+                gradedAt: { type: string, format: date-time }

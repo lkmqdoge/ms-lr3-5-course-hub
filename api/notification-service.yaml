@@ -1,0 +1,159 @@
+openapi: 3.1.0
+info:
+  title: notification-service
+  version: 1.0.0
+  description: >-
+    Письма и push-уведомления. Некритичный сервис, допускает задержку: его сбой
+    не должен ломать покупку и обучение.
+
+    Внешнего API нет — сервис только читает события из Kafka и доставляет сообщения
+    через почтового провайдера. Этот файл содержит только схемы (раздел
+    `components/schemas`), сам объект `paths` пуст.
+
+    Владеет данными: ИсторияОтправок (MongoDB — у сообщений разная структура по шаблонам).
+    Подписан на `enrollment.activated`, `payment.failed`, `course.completed`,
+    `submission.graded`. Как издатель событий не выступает.
+    Правила обработчика: идемпотентность по `eventId`, повторная доставка с
+    экспоненциальной задержкой, после исчерпания попыток — DLQ (`<топик>.dlq`).
+servers: []
+tags: []
+paths: {}
+components:
+  schemas:
+    DeliveryChannel:
+      type: string
+      enum: [EMAIL, PUSH]
+    DeliveryStatus:
+      type: string
+      enum: [PENDING, SENT, DELIVERED, FAILED]
+    MessageTemplate:
+      type: string
+      description: Шаблон сообщения
+      enum:
+        - WELCOME_TO_COURSE      # enrollment.activated — «Добро пожаловать на курс»
+        - PAYMENT_FAILED         # payment.failed
+        - PAYMENT_REFUNDED       # payment.refunded (спорные возвраты)
+        - CERTIFICATE_ISSUED     # course.completed — уведомление о выданном сертификате
+        - SUBMISSION_GRADED      # submission.graded — обратная связь автора
+    Message:
+      type: object
+      description: >-
+        Сообщение (документ ИсторияОтправок в MongoDB): канал, шаблон, статус доставки.
+        Структура payload различается по шаблону.
+      required: [id, eventId, channel, template, recipientId, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        eventId: { type: string, format: uuid, description: Идемпотентность доставки по eventId входящего события }
+        correlationId: { type: string, format: uuid }
+        channel: { $ref: '#/components/schemas/DeliveryChannel' }
+        template: { $ref: '#/components/schemas/MessageTemplate' }
+        recipientId: { type: string, format: uuid, description: studentId или authorId }
+        status: { $ref: '#/components/schemas/DeliveryStatus' }
+        subject: { type: string }
+        body: { type: string }
+        providerMessageId: { type: string, description: Идентификатор письма у почтового провайдера }
+        attempts: { type: integer, description: Число попыток доставки }
+        lastError: { type: string }
+        createdAt: { type: string, format: date-time }
+        sentAt: { type: string, format: date-time }
+    EventEnvelope:
+      type: object
+      description: >-
+        Общая структура сообщения Kafka (см. README, раздел 6). Схемы событий лежат
+        в OpenAPI-файлах издателей: enrollment-service.yaml, payment-service.yaml,
+        learning-service.yaml, assessment-service.yaml. Схемы ниже приведены для
+        удобства подписчиков и описывают только те события, на которые подписан
+        notification-service.
+      required: [eventId, eventType, schemaVersion, correlationId, occurredAt, payload]
+      properties:
+        eventId: { type: string, format: uuid }
+        eventType: { type: string, example: enrollment.activated }
+        schemaVersion: { type: integer, example: 1 }
+        correlationId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        payload: { type: object, additionalProperties: true }
+    EnrollmentActivatedEvent:
+      type: object
+      description: >-
+        Событие `enrollment.activated` (топик `enrollments`, ключ `enrollmentId`,
+        издатель — enrollment). Триггер письма «Добро пожаловать на курс».
+        Схема-издатель: api/enrollment-service.yaml.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [enrollment.activated] }
+            payload:
+              type: object
+              required: [enrollmentId, studentId, courseId, activatedAt]
+              properties:
+                enrollmentId: { type: string, format: uuid }
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                activatedAt: { type: string, format: date-time }
+    PaymentFailedEvent:
+      type: object
+      description: >-
+        Событие `payment.failed` (топик `payments`, ключ `enrollmentId`,
+        издатель — payment). Триггер письма об отклонённой оплате.
+        Схема-издатель: api/payment-service.yaml.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [payment.failed] }
+            payload:
+              type: object
+              required: [paymentId, enrollmentId, failedAt]
+              properties:
+                paymentId: { type: string, format: uuid }
+                enrollmentId: { type: string, format: uuid }
+                studentId: { type: string, format: uuid }
+                amount: { type: number }
+                currency: { type: string, example: RUB }
+                reason: { type: string }
+                failedAt: { type: string, format: date-time }
+    CourseCompletedEvent:
+      type: object
+      description: >-
+        Событие `course.completed` (топик `learning`, ключ `studentId`,
+        издатель — learning). Триггер уведомления о выданном сертификате.
+        Схема-издатель: api/learning-service.yaml.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [course.completed] }
+            payload:
+              type: object
+              required: [studentId, courseId, certificateId, completedAt]
+              properties:
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                certificateId: { type: string, format: uuid }
+                certificateUrl: { type: string, format: uri }
+                completedAt: { type: string, format: date-time }
+    SubmissionGradedEvent:
+      type: object
+      description: >-
+        Событие `submission.graded` (топик `assessments`, ключ `studentId`,
+        издатель — assessment). Триггер письма с обратной связью автора.
+        Схема-издатель: api/assessment-service.yaml.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [submission.graded] }
+            payload:
+              type: object
+              required: [submissionId, studentId, courseId, grade, gradedAt]
+              properties:
+                submissionId: { type: string, format: uuid }
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                grade:
+                  type: string
+                  enum: [PASSED, REJECTED]
+                score: { type: number }
+                feedback: { type: string }
+                gradedAt: { type: string, format: date-time }

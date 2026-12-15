@@ -1,0 +1,202 @@
+openapi: 3.1.0
+info:
+  title: media-service
+  version: 1.0.0
+  description: >-
+    Загрузка, транскодирование и выдача видео. Тяжёлые фоновые задачи и большие
+    файлы — обработка масштабируется воркерами независимо.
+
+    Владеет данными: Ресурс (исходный файл), Рендиция (варианты видео в 360p/720p/1080p).
+    Файлы хранятся в MinIO, выдача по подписанным ссылкам с TTL.
+
+    Публикует событие `media.ready` (топик `media`, ключ `mediaId`) через
+    transactional outbox; ни от кого не зависит.
+    Внутренние эндпоинты помечены тегом `internal` и недоступны снаружи через Gateway.
+servers:
+  - url: https://api.coursehub.local/media
+    description: Через API Gateway
+  - url: http://media-service:8080
+    description: Внутренний адрес (service-to-service)
+tags:
+  - name: public
+    description: Эндпоинты для клиентов через Gateway (роль author)
+  - name: internal
+    description: Синхронные вызовы других сервисов (learning-service)
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/media:
+    post:
+      tags: [public]
+      summary: Загрузить видео
+      description: >-
+        Автор запрашивает загрузку исходного видео. Сервис выдаёт подписанную ссылку
+        для прямой загрузки в MinIO и создаёт ресурс в статусе PROCESSING. После
+        завершения транскодирования публикуется `media.ready`, и урок можно публиковать.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateMediaRequest' }
+            example:
+              courseId: 'c1a7e5f2-3b64-4d0e-9a11-6f2d8b0c7e31'
+              lessonId: 'f1e2d3c4-0000-4000-8000-000000000001'
+              fileName: 'lesson-01-intro.mp4'
+              contentType: video/mp4
+              sizeBytes: 734003200
+      responses:
+        '202':
+          description: Ресурс создан, транскодирование запущено; выдана ссылка для загрузки файла
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Media' }
+        '400':
+          description: Некорректные метаданные (тип, размер)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '413':
+          description: Файл превышает допустимый размер
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '415':
+          description: Недопустимый тип файла (не видео)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /internal/v1/media/{id}/playback-url:
+    get:
+      tags: [internal]
+      summary: Подписанная ссылка на видео
+      description: >-
+        Вызывается learning-service при открытии видео-урока. Возвращает временную
+        подписанную ссылку на рендицию в MinIO с TTL. Ссылка только для ресурса
+        в статусе READY.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid }, description: mediaId }
+      responses:
+        '200':
+          description: Подписанная ссылка
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaybackUrl' }
+        '404':
+          description: Ресурс не найден
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: Видео ещё обрабатывается (PROCESSING) или обработка не удалась (FAILED)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT из Keycloak, роли student / author / admin
+  schemas:
+    RenditionResolution:
+      type: string
+      enum: ['360p', '720p', '1080p']
+    CreateMediaRequest:
+      type: object
+      required: [courseId, lessonId, fileName, contentType, sizeBytes]
+      properties:
+        courseId: { type: string, format: uuid }
+        lessonId: { type: string, format: uuid }
+        fileName: { type: string }
+        contentType: { type: string, example: video/mp4 }
+        sizeBytes: { type: integer, format: int64, minimum: 1 }
+    Media:
+      type: object
+      description: Ресурс — исходный файл и его рендиции
+      required: [id, courseId, lessonId, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        courseId: { type: string, format: uuid }
+        lessonId: { type: string, format: uuid }
+        fileName: { type: string }
+        contentType: { type: string }
+        sizeBytes: { type: integer, format: int64 }
+        status:
+          type: string
+          enum: [PROCESSING, READY, FAILED]
+          description: После READY каталогу отправляется media.ready
+        uploadUrl:
+          type: string
+          format: uri
+          description: Подписанная ссылка (PUT) для загрузки исходного файла в MinIO с TTL
+        uploadExpiresAt: { type: string, format: date-time }
+        renditions:
+          type: array
+          description: Заполняется после транскодирования
+          items: { $ref: '#/components/schemas/Rendition' }
+        createdAt: { type: string, format: date-time }
+    Rendition:
+      type: object
+      description: Рендиция — вариант видео в 360p/720p/1080p
+      required: [resolution, objectKey]
+      properties:
+        resolution: { $ref: '#/components/schemas/RenditionResolution' }
+        objectKey: { type: string, description: Ключ объекта в MinIO }
+        sizeBytes: { type: integer, format: int64 }
+    PlaybackUrl:
+      type: object
+      required: [mediaId, playbackUrl, expiresAt]
+      properties:
+        mediaId: { type: string, format: uuid }
+        playbackUrl:
+          type: string
+          format: uri
+          description: Временный подписанный адрес для просмотра
+        resolution: { $ref: '#/components/schemas/RenditionResolution' }
+        expiresAt: { type: string, format: date-time, description: TTL подписанной ссылки }
+    Problem:
+      type: object
+      description: Единая модель ошибок (RFC 9457)
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        traceId: { type: string }
+    EventEnvelope:
+      type: object
+      description: >-
+        Общая структура сообщения Kafka. Схемы событий издателя лежат в этом файле.
+        Обработчики идемпотентны по eventId, повторная доставка — с экспоненциальной
+        задержкой, после исчерпания попыток — DLQ (`media.dlq`).
+      required: [eventId, eventType, schemaVersion, correlationId, occurredAt, payload]
+      properties:
+        eventId: { type: string, format: uuid }
+        eventType: { type: string, example: media.ready }
+        schemaVersion: { type: integer, example: 1 }
+        correlationId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        payload: { type: object, additionalProperties: true }
+    MediaReadyEvent:
+      type: object
+      description: >-
+        Событие `media.ready`, топик `media`, ключ `mediaId`.
+        Подписчик: catalog — после события урок можно публиковать.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [media.ready] }
+            payload:
+              type: object
+              required: [mediaId, courseId, lessonId, readyAt]
+              properties:
+                mediaId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                lessonId: { type: string, format: uuid }
+                renditions:
+                  type: array
+                  items: { $ref: '#/components/schemas/Rendition' }
+                readyAt: { type: string, format: date-time }

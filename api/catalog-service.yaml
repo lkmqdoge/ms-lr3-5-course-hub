@@ -1,0 +1,241 @@
+openapi: 3.1.0
+info:
+  title: catalog-service
+  version: 1.0.0
+  description: >-
+    Витрина курсов: структура, цены, публикация, поиск.
+
+    Владеет данными: Курс, Модуль, Урок (метаданные), Категория.
+
+    Публикует события `course.published` и `course.unpublished` в топик `courses`
+    (ключ `courseId`) через transactional outbox; подписан на `media.ready`.
+
+    Внутренние эндпоинты помечены тегом `internal` и недоступны снаружи через Gateway.
+servers:
+  - url: https://api.coursehub.local/catalog
+    description: Через API Gateway
+  - url: http://catalog-service:8080
+    description: Внутренний адрес (service-to-service)
+tags:
+  - name: public
+    description: Эндпоинты для клиентов через Gateway (роль student/author/admin)
+  - name: internal
+    description: Синхронные вызовы других сервисов
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/courses:
+    get:
+      tags: [public]
+      summary: Поиск и список курсов
+      description: >-
+        Полнотекстовый поиск с фильтрами по категории, цене, уровню и рейтингу
+        (OpenSearch). Кэш карточек в Redis; чтений в 100 раз больше, чем записей.
+      security: []
+      parameters:
+        - { in: query, name: page, schema: { type: integer, minimum: 0, default: 0 }, description: Номер страницы }
+        - { in: query, name: size, schema: { type: integer, minimum: 1, maximum: 100, default: 20 }, description: Размер страницы }
+        - { in: query, name: q, schema: { type: string }, description: Полнотекстовый поисковый запрос }
+        - { in: query, name: category, schema: { type: string }, description: Slug категории }
+        - { in: query, name: minPrice, schema: { type: number, minimum: 0 }, description: Минимальная цена }
+        - { in: query, name: maxPrice, schema: { type: number, minimum: 0 }, description: Максимальная цена }
+        - in: query
+          name: level
+          schema: { $ref: '#/components/schemas/Level' }
+        - in: query
+          name: sort
+          schema:
+            type: string
+            enum: [relevance, price_asc, price_desc, rating_desc, newest]
+            default: relevance
+      responses:
+        '200':
+          description: Страница курсов
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CoursePage' }
+        '400':
+          description: Некорректные параметры фильтров или пагинации
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /api/v1/courses/{id}:
+    get:
+      tags: [public]
+      summary: Карточка курса
+      security: []
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Карточка курса
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Course' }
+        '404':
+          description: Курс не найден или не опубликован
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /internal/v1/courses/{id}:
+    get:
+      tags: [internal]
+      summary: Проверить публикацию и цену курса
+      description: >-
+        Вызывается enrollment-service при покупке: проверяет, что курс опубликован,
+        и возвращает актуальную цену и структуру для копии в обучение.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Курс найден
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CourseSnapshot' }
+        '404':
+          description: Курс не найден или не опубликован
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          description: >-
+            Catalog недоступен (таймаут 2 с, одна повторная попытка, circuit breaker).
+            Зачисление не создаётся, компенсировать нечего.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT из Keycloak, роли student / author / admin
+  schemas:
+    Level:
+      type: string
+      enum: [BEGINNER, INTERMEDIATE, ADVANCED]
+    Course:
+      type: object
+      description: Витрина курса (каталог)
+      required: [id, title, authorId, price, currency, published]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        description: { type: string }
+        authorId: { type: string, format: uuid }
+        authorName: { type: string }
+        category: { type: string, description: Slug категории }
+        tags:
+          type: array
+          items: { type: string }
+        level: { $ref: '#/components/schemas/Level' }
+        price: { type: number }
+        currency: { type: string, example: RUB }
+        rating: { type: number, minimum: 0, maximum: 5 }
+        lessonsCount: { type: integer }
+        durationMinutes: { type: integer }
+        coverUrl: { type: string, format: uri }
+        published: { type: boolean }
+        publishedAt: { type: string, format: date-time }
+    CoursePage:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Course' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+    LessonMeta:
+      type: object
+      required: [id, title, type]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        type:
+          type: string
+          enum: [VIDEO, QUIZ, ASSIGNMENT]
+        durationMinutes: { type: integer }
+        mediaId: { type: string, format: uuid, description: Заполняется после media.ready }
+    Module:
+      type: object
+      required: [id, title, lessons]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        lessons:
+          type: array
+          items: { $ref: '#/components/schemas/LessonMeta' }
+    CourseSnapshot:
+      type: object
+      description: Данные курса для enrollment (проверка публикации и цены) и для копии структуры в learning/assessment
+      required: [id, title, published, price, currency, modules]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        published: { type: boolean }
+        price: { type: number }
+        currency: { type: string, example: RUB }
+        modules:
+          type: array
+          items: { $ref: '#/components/schemas/Module' }
+    Problem:
+      type: object
+      description: Единая модель ошибок (RFC 9457)
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        traceId: { type: string }
+    EventEnvelope:
+      type: object
+      description: >-
+        Общая структура сообщения Kafka. Схемы событий издателя лежат в этом файле.
+        Обработчики идемпотентны по eventId, повторная доставка — с экспоненциальной
+        задержкой, после исчерпания попыток — DLQ (`courses.dlq`).
+      required: [eventId, eventType, schemaVersion, correlationId, occurredAt, payload]
+      properties:
+        eventId: { type: string, format: uuid }
+        eventType: { type: string, example: course.published }
+        schemaVersion: { type: integer, example: 1 }
+        correlationId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        payload: { type: object, additionalProperties: true }
+    CoursePublishedEvent:
+      type: object
+      description: >-
+        Событие `course.published`, топик `courses`, ключ `courseId`.
+        Издатель — catalog, подписчики — learning, assessment (копия структуры курса).
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [course.published] }
+            payload:
+              type: object
+              required: [courseId, title, publishedAt]
+              properties:
+                courseId: { type: string, format: uuid }
+                title: { type: string }
+                modules:
+                  type: array
+                  items: { $ref: '#/components/schemas/Module' }
+                publishedAt: { type: string, format: date-time }
+    CourseUnpublishedEvent:
+      type: object
+      description: Событие `course.unpublished`, топик `courses`, ключ `courseId`
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [course.unpublished] }
+            payload:
+              type: object
+              required: [courseId, unpublishedAt]
+              properties:
+                courseId: { type: string, format: uuid }
+                unpublishedAt: { type: string, format: date-time }

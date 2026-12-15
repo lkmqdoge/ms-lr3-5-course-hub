@@ -1,0 +1,218 @@
+openapi: 3.1.0
+info:
+  title: learning-service
+  version: 1.0.0
+  description: >-
+    Прохождение курса, прогресс, сертификаты. Самая высокая нагрузка на запись,
+    пики по вечерам — частые мелкие записи прогресса требуют отдельного хранилища
+    (MongoDB: документ «студент + курс» с массивом завершённых уроков) и масштабирования.
+
+    Владеет данными: Доступ, Прогресс, Сертификат (PDF в MinIO, выдача по подписанной ссылке).
+
+    Публикует события `lesson.completed`, `course.completed` (топик `learning`,
+    ключ `studentId`) через transactional outbox.
+
+    Зависимости: media (sync — подписанная ссылка на видео); подписан на
+    `enrollment.*`, `course.published`, `assessment.passed`.
+servers:
+  - url: https://api.coursehub.local/learning
+    description: Через API Gateway
+  - url: http://learning-service:8080
+    description: Внутренний адрес (service-to-service)
+tags:
+  - name: public
+    description: Эндпоинты для клиентов через Gateway (роль student)
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/my/courses/{id}/lessons/{lessonId}:
+    get:
+      tags: [public]
+      summary: Материал урока для студента
+      description: >-
+        Отдаёт урок и контекст прогресса, чтобы студент мог продолжить с места
+        остановки. Для видео-урока learning синхронно запрашивает у media
+        `GET /internal/v1/media/{mediaId}/playback-url` и отдаёт подписанную ссылку.
+        Доступ выдаётся только при активном зачислении (событие `enrollment.activated`).
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid }, description: courseId }
+        - { in: path, name: lessonId, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Урок и прогресс по курсу
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Lesson' }
+        '403':
+          description: Нет активного зачисления на курс (доступ ещё не оформлен или отозван)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: Урок не найден в структуре курса
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /api/v1/my/courses/{id}/lessons/{lessonId}/complete:
+    post:
+      tags: [public]
+      summary: Отметить урок завершённым
+      description: >-
+        Частая мелкая запись прогресса. Публикует `lesson.completed`; когда все
+        уроки курса завершены и тесты сданы (`assessment.passed`), курс считается
+        пройденным, выдаётся сертификат и публикуется `course.completed`.
+        Повторный вызов для уже завершённого урока идемпотентен.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid }, description: courseId }
+        - { in: path, name: lessonId, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Урок завершён (в том числе повторно — идемпотентно)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CourseProgress' }
+        '403':
+          description: Нет активного зачисления на курс
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: Урок не найден в структуре курса
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /api/v1/my/courses/{id}/progress:
+    get:
+      tags: [public]
+      summary: Прогресс по курсу
+      description: Набор завершённых уроков и статус сертификата.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid }, description: courseId }
+      responses:
+        '200':
+          description: Прогресс по курсу
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CourseProgress' }
+        '403':
+          description: Нет активного зачисления на курс
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT из Keycloak, роли student / author / admin
+  schemas:
+    LessonType:
+      type: string
+      enum: [VIDEO, QUIZ, ASSIGNMENT]
+    Lesson:
+      type: object
+      description: Урок, доступный студенту (в Обучении курс — набор уроков с прогрессом)
+      required: [id, title, type, completed]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        type: { $ref: '#/components/schemas/LessonType' }
+        content:
+          type: object
+          description: Содержимое урока; для видео — подписанная ссылка из media-service
+          properties:
+            playbackUrl:
+              type: string
+              format: uri
+              description: Подписанная ссылка на рендицию видео с TTL
+            playbackExpiresAt: { type: string, format: date-time }
+            description: { type: string }
+        completed: { type: boolean }
+        nextLessonId: { type: string, format: uuid, description: Для продолжения с места остановки }
+        progress: { $ref: '#/components/schemas/CourseProgress' }
+    CourseProgress:
+      type: object
+      description: Прогресс — документ «студент + курс» с массивом завершённых уроков
+      required: [courseId, completedLessonIds, completedLessons, totalLessons, progressPercent]
+      properties:
+        courseId: { type: string, format: uuid }
+        completedLessonIds:
+          type: array
+          items: { type: string, format: uuid }
+        completedLessons: { type: integer }
+        totalLessons: { type: integer }
+        progressPercent: { type: number, minimum: 0, maximum: 100 }
+        testsPassed: { type: boolean, description: Все обязательные тесты сданы (assessment.passed) }
+        completed: { type: boolean, description: Курс пройден }
+        certificate:
+          type: object
+          description: Заполняется после course.completed
+          properties:
+            certificateId: { type: string, format: uuid }
+            downloadUrl:
+              type: string
+              format: uri
+              description: Подписанная ссылка на PDF из MinIO с TTL
+            issuedAt: { type: string, format: date-time }
+    Problem:
+      type: object
+      description: Единая модель ошибок (RFC 9457)
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        traceId: { type: string }
+    EventEnvelope:
+      type: object
+      description: >-
+        Общая структура сообщения Kafka. Схемы событий издателя лежат в этом файле.
+        Обработчики идемпотентны по eventId, повторная доставка — с экспоненциальной
+        задержкой, после исчерпания попыток — DLQ (`learning.dlq`).
+      required: [eventId, eventType, schemaVersion, correlationId, occurredAt, payload]
+      properties:
+        eventId: { type: string, format: uuid }
+        eventType: { type: string, example: lesson.completed }
+        schemaVersion: { type: integer, example: 1 }
+        correlationId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        payload: { type: object, additionalProperties: true }
+    LessonCompletedEvent:
+      type: object
+      description: >-
+        Событие `lesson.completed`, топик `learning`, ключ `studentId`.
+        Подписчик: notification.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [lesson.completed] }
+            payload:
+              type: object
+              required: [studentId, courseId, lessonId, completedAt]
+              properties:
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                lessonId: { type: string, format: uuid }
+                completedAt: { type: string, format: date-time }
+    CourseCompletedEvent:
+      type: object
+      description: >-
+        Событие `course.completed`, топик `learning`, ключ `studentId`.
+        Подписчик: notification (уведомление о выданном сертификате).
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [course.completed] }
+            payload:
+              type: object
+              required: [studentId, courseId, certificateId, completedAt]
+              properties:
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                certificateId: { type: string, format: uuid }
+                certificateUrl: { type: string, format: uri }
+                completedAt: { type: string, format: date-time }

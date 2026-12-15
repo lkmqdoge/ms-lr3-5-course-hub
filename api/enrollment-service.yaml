@@ -1,0 +1,297 @@
+openapi: 3.1.0
+info:
+  title: enrollment-service
+  version: 1.0.0
+  description: >-
+    Покупка курса и право на него; оркестратор саги покупки и возврата.
+
+    Владеет данными: Зачисление, ЗапросВозврата. Окно возврата — 14 дней с момента
+    активации, таймаут неоплаченного зачисления — 30 минут (PENDING_PAYMENT → EXPIRED).
+
+    Машина состояний зачисления:
+    PENDING_PAYMENT → ACTIVE (payment.completed) | CANCELLED (payment.failed) | EXPIRED (таймаут);
+    ACTIVE → REFUND_PENDING (запрос возврата в течение 14 дней);
+    REFUND_PENDING → REFUNDED (payment.refunded) | ACTIVE (возврат отклонён).
+
+    Публикует события `enrollment.activated`, `enrollment.revoked` (топик `enrollments`,
+    ключ `enrollmentId`) и команды `payment.refund.requested`, `payment.cancel.requested`
+    (топик `payment-commands`, ключ `enrollmentId`) через transactional outbox.
+
+    Зависимости: catalog (sync), payment (sync), подписан на `payment.*`.
+    Внутренние эндпоинты помечены тегом `internal` и недоступны снаружи через Gateway.
+servers:
+  - url: https://api.coursehub.local/enrollment
+    description: Через API Gateway
+  - url: http://enrollment-service:8080
+    description: Внутренний адрес (service-to-service)
+tags:
+  - name: public
+    description: Эндпоинты для клиентов через Gateway (роль student)
+  - name: internal
+    description: Синхронные вызовы других сервисов
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/enrollments:
+    post:
+      tags: [public]
+      summary: Начать покупку курса
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, format: uuid }
+          description: Ключ идемпотентности покупки; повторный вызов возвращает то же зачисление
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateEnrollmentRequest' }
+            example: { courseId: 'c1a7e5f2-3b64-4d0e-9a11-6f2d8b0c7e31' }
+      responses:
+        '201':
+          description: Зачисление создано, ожидает оплаты
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Enrollment' }
+        '404':
+          description: Курс не найден или не опубликован
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: Курс уже куплен
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          description: >-
+            Catalog недоступен (таймаут 2 с, одна повторная попытка, circuit breaker).
+            Зачисление не создаётся, компенсировать нечего.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+    get:
+      tags: [public]
+      summary: Мои зачисления
+      parameters:
+        - { in: query, name: page, schema: { type: integer, minimum: 0, default: 0 } }
+        - { in: query, name: size, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+        - in: query
+          name: status
+          schema: { $ref: '#/components/schemas/EnrollmentStatus' }
+      responses:
+        '200':
+          description: Страница зачислений
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EnrollmentPage' }
+  /api/v1/enrollments/{id}:
+    get:
+      tags: [public]
+      summary: Статус зачисления
+      description: >-
+        Используется клиентом для проверки статуса покупки. До активации доступа
+        в learning студент видит «доступ оформляется».
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Зачисление
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Enrollment' }
+        '404':
+          description: Зачисление не найдено или не принадлежит студенту
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /api/v1/enrollments/{id}/refund:
+    post:
+      tags: [public]
+      summary: Запросить возврат
+      description: >-
+        Доступно для зачислений в статусе ACTIVE в течение 14 дней с момента активации
+        (окно возврата). Зачисление переходит в REFUND_PENDING, enrollment отправляет
+        команду `payment.refund.requested`; после `payment.refunded` — REFUNDED и
+        `enrollment.revoked` (доступ отзывается), при отклонении возврата — ACTIVE.
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateRefundRequest' }
+            example: { reason: 'Курс не подошёл' }
+      responses:
+        '202':
+          description: Запрос возврата принят, статус REFUND_PENDING
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Enrollment' }
+        '403':
+          description: Возврат доступен только владельцу зачисления
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: Зачисление не найдено
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: >-
+            Возврат невозможен: окно 14 дней истекло, статус не ACTIVE
+            или запрос возврата уже обрабатывается
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT из Keycloak, роли student / author / admin
+  schemas:
+    EnrollmentStatus:
+      type: string
+      enum: [PENDING_PAYMENT, ACTIVE, CANCELLED, EXPIRED, REFUND_PENDING, REFUNDED]
+    CreateEnrollmentRequest:
+      type: object
+      required: [courseId]
+      properties:
+        courseId: { type: string, format: uuid }
+    CreateRefundRequest:
+      type: object
+      properties:
+        reason: { type: string, description: Причина возврата для администратора }
+    Enrollment:
+      type: object
+      required: [id, courseId, status, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        courseId: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/EnrollmentStatus' }
+        price: { type: number, description: Цена на момент покупки }
+        currency: { type: string, example: RUB }
+        paymentUrl: { type: string, format: uri, description: Ссылка на оплату из payment-service }
+        expiresAt: { type: string, format: date-time, description: Дедлайн оплаты (30 минут) или конец окна возврата }
+    EnrollmentPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Enrollment' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+    Problem:
+      type: object
+      description: Единая модель ошибок (RFC 9457)
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        traceId: { type: string }
+    EventEnvelope:
+      type: object
+      description: >-
+        Общая структура сообщения Kafka. Схемы событий издателя лежат в этом файле.
+        Обработчики идемпотентны по eventId, повторная доставка — с экспоненциальной
+        задержкой, после исчерпания попыток — DLQ (`<топик>.dlq`).
+      required: [eventId, eventType, schemaVersion, correlationId, occurredAt, payload]
+      properties:
+        eventId: { type: string, format: uuid }
+        eventType: { type: string, example: enrollment.activated }
+        schemaVersion: { type: integer, example: 1 }
+        correlationId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        payload: { type: object, additionalProperties: true }
+    EnrollmentActivatedEvent:
+      type: object
+      description: >-
+        Событие `enrollment.activated`, топик `enrollments`, ключ `enrollmentId`.
+        Подписчики: learning (создать доступ и прогресс), notification (письмо
+        «Добро пожаловать на курс»). Пример — в README, раздел 6.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [enrollment.activated] }
+            payload:
+              type: object
+              required: [enrollmentId, studentId, courseId, activatedAt]
+              properties:
+                enrollmentId: { type: string, format: uuid }
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                activatedAt: { type: string, format: date-time }
+    EnrollmentRevokedEvent:
+      type: object
+      description: >-
+        Событие `enrollment.revoked`, топик `enrollments`, ключ `enrollmentId`.
+        Подписчик: learning (отозвать доступ после возврата).
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [enrollment.revoked] }
+            payload:
+              type: object
+              required: [enrollmentId, studentId, courseId, revokedAt]
+              properties:
+                enrollmentId: { type: string, format: uuid }
+                studentId: { type: string, format: uuid }
+                courseId: { type: string, format: uuid }
+                reason:
+                  type: string
+                  enum: [REFUNDED, ADMIN]
+                revokedAt: { type: string, format: date-time }
+    PaymentRefundRequestedCommand:
+      type: object
+      description: >-
+        Команда `payment.refund.requested`, топик `payment-commands`, ключ `enrollmentId`.
+        Издатель — enrollment, получатель — payment. Также отправляется, когда оплата
+        пришла после истечения зачисления (сбой 3 саги: доступ не выдаём, делаем возврат).
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [payment.refund.requested] }
+            payload:
+              type: object
+              required: [enrollmentId, paymentId, reason]
+              properties:
+                enrollmentId: { type: string, format: uuid }
+                paymentId: { type: string, format: uuid }
+                amount: { type: number }
+                currency: { type: string, example: RUB }
+                reason:
+                  type: string
+                  enum: [REFUND_REQUESTED, EXPIRED_WITH_PAYMENT]
+                requestedAt: { type: string, format: date-time }
+    PaymentCancelRequestedCommand:
+      type: object
+      description: >-
+        Команда `payment.cancel.requested`, топик `payment-commands`, ключ `enrollmentId`.
+        Отправляется фоновой задачей при таймауте 30 минут (сбой 2 саги): payment
+        закрывает платёжную сессию.
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            eventType: { type: string, enum: [payment.cancel.requested] }
+            payload:
+              type: object
+              required: [enrollmentId, paymentId]
+              properties:
+                enrollmentId: { type: string, format: uuid }
+                paymentId: { type: string, format: uuid }
+                requestedAt: { type: string, format: date-time }
