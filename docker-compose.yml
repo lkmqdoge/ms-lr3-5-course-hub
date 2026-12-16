@@ -1,0 +1,197 @@
+# ============================================================================
+# CourseHub — локальный запуск всей системы через Docker Compose (LR4).
+#
+#   docker compose up --build
+#
+# После старта:
+#   Gateway:       http://localhost:8088  (единственная точка входа клиента)
+#   Каталог:       http://localhost:8088/api/v1/courses
+#   Демо-сценарий: GATEWAY_URL=http://localhost:8088 bash scripts/demo.sh
+#
+# Зависимости:
+#   * Брокер сообщений — event-bus (собственный in-memory брокер-мок Kafka
+#     с HTTP-подписчиками, retry и DLQ). Kafka/RabbitMQ не требуются.
+#   * Хранилища — SQLite-файлы внутри контейнеров enrollment/payment
+#     (том coursehub-data сохраняет их между перезапусками).
+#   * Внешние системы замоканы внутри сервисов: платёжный шлюз — через
+#     POST /webhooks/payment-gateway и /internal/v1/payments/{id}/simulate,
+#     presigned-URL объектного хранилища (MinIO/S3) — заглушка в media-service.
+#
+# Healthcheck использует bash /dev/tcp — в образах aspnet нет wget/curl.
+# ============================================================================
+name: coursehub
+
+x-env-base: &env-base
+  ASPNETCORE_ENVIRONMENT: Production
+  EventBus__Url: http://event-bus:8090
+
+x-health: &health
+  interval: 5s
+  timeout: 3s
+  retries: 20
+  start_period: 10s
+
+services:
+  # --- Инфраструктура: in-memory брокер сообщений (мок Kafka) ---------------
+  event-bus:
+    build:
+      context: .
+      args: { SERVICE_DIR: event-bus, PROJECT: CourseHub.EventBus }
+    restart: unless-stopped
+    environment:
+      urls: http://+:8090
+      Subscriptions__payments__0: http://enrollment:8082/consume
+      Subscriptions__payments__1: http://notification:8086/consume
+      Subscriptions__enrollments__0: http://learning:8084/consume
+      Subscriptions__enrollments__1: http://notification:8086/consume
+      Subscriptions__payment_commands__0: http://payment:8083/consume
+      Subscriptions__media__0: http://catalog:8081/consume
+      Subscriptions__learning__0: http://notification:8086/consume
+      Subscriptions__courses__0: http://learning:8084/consume
+    # Порты публикуются на localhost для отладки и scripts/demo.sh.
+    ports:
+      - "127.0.0.1:8090:8090"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3</dev/tcp/localhost/8090"]
+
+  # --- Бизнес-сервисы --------------------------------------------------------
+  catalog:
+    build:
+      context: .
+      args: { SERVICE_DIR: catalog, PROJECT: CourseHub.Catalog }
+    restart: unless-stopped
+    environment:
+      <<: *env-base
+      urls: http://+:8081
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      event-bus:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3</dev/tcp/localhost/8081"]
+
+  payment:
+    build:
+      context: .
+      args: { SERVICE_DIR: payment, PROJECT: CourseHub.Payment }
+    restart: unless-stopped
+    environment:
+      <<: *env-base
+      urls: http://+:8083
+      Payment__DbPath: /data/payment.db
+      Payment__GatewayPublicUrl: http://localhost:8088/pay
+    ports:
+      - "127.0.0.1:8083:8083"
+    volumes:
+      - coursehub-data:/data
+    depends_on:
+      event-bus:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3</dev/tcp/localhost/8083"]
+
+  enrollment:
+    build:
+      context: .
+      args: { SERVICE_DIR: enrollment, PROJECT: CourseHub.Enrollment }
+    restart: unless-stopped
+    environment:
+      <<: *env-base
+      urls: http://+:8082
+      Enrollment__DbPath: /data/enrollment.db
+      Catalog__Url: http://catalog:8081
+      Payment__Url: http://payment:8083
+    volumes:
+      - coursehub-data:/data
+    depends_on:
+      event-bus:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3</dev/tcp/localhost/8082"]
+
+  learning:
+    build:
+      context: .
+      args: { SERVICE_DIR: learning, PROJECT: CourseHub.Learning }
+    restart: unless-stopped
+    environment:
+      <<: *env-base
+      urls: http://+:8084
+      Media__Url: http://media:8085
+      Catalog__Url: http://catalog:8081
+    depends_on:
+      event-bus:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3</dev/tcp/localhost/8084"]
+
+  media:
+    build:
+      context: .
+      args: { SERVICE_DIR: media, PROJECT: CourseHub.Media }
+    restart: unless-stopped
+    environment:
+      <<: *env-base
+      urls: http://+:8085
+      Media__ProcessingSeconds: "5"   # ускоренное «транскодирование» для демо
+    depends_on:
+      event-bus:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3</dev/tcp/localhost/8085"]
+
+  notification:
+    build:
+      context: .
+      args: { SERVICE_DIR: notification, PROJECT: CourseHub.Notification }
+    restart: unless-stopped
+    environment:
+      <<: *env-base
+      urls: http://+:8086
+    ports:
+      - "127.0.0.1:8086:8086"
+    depends_on:
+      event-bus:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3</dev/tcp/localhost/8086"]
+
+  # --- API Gateway (единственная точка входа клиента) ------------------------
+  gateway:
+    build:
+      context: .
+      args: { SERVICE_DIR: gateway, PROJECT: CourseHub.Gateway }
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      urls: http://+:8080
+      Routes__0__Prefix: /api/v1/courses
+      Routes__0__Target: http://catalog:8081
+      Routes__1__Prefix: /api/v1/enrollments
+      Routes__1__Target: http://enrollment:8082
+      Routes__2__Prefix: /api/v1/my
+      Routes__2__Target: http://learning:8084
+      Routes__3__Prefix: /api/v1/media
+      Routes__3__Target: http://media:8085
+    ports:
+      # На хосте 8080 может быть занят другим приложением — gateway публикуется на 8088.
+      - "8088:8080"
+    depends_on:
+      - catalog
+      - enrollment
+      - learning
+      - media
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3</dev/tcp/localhost/8080"]
+
+volumes:
+  coursehub-data:

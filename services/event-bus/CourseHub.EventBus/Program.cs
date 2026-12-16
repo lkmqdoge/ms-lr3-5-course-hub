@@ -9,7 +9,7 @@ using CourseHub.Shared;
 // Сервисы публикуют события через POST /publish { topic, key, envelope }.
 // Брокер хранит историю, доставляет события подписчикам по HTTP (webhook-style)
 // с повторными попытками и, после исчерпания, кладёт их в DLQ (<топик>.dlq).
-// Команды и события различаются только топиком (payment-commands vs payments).
+// Команды и события различаются только топиком (payment_commands vs payments).
 // ============================================================================
 
 var builder = WebApplication.CreateBuilder(args);
@@ -76,7 +76,7 @@ app.Run();
 
 async Task DeliverAsync(string topic, string subscriberUrl, BusMessage message)
 {
-    const int maxAttempts = 3;
+    const int maxAttempts = 5;
     for (var attempt = 1; attempt <= maxAttempts; attempt++)
     {
         try
@@ -90,7 +90,7 @@ async Task DeliverAsync(string topic, string subscriberUrl, BusMessage message)
         {
             Console.WriteLine($"[event-bus] {subscriberUrl} недоступен: {ex.Message} (попытка {attempt}/{maxAttempts})");
         }
-        await Task.Delay(TimeSpan.FromMilliseconds(500 * attempt));
+        await Task.Delay(TimeSpan.FromMilliseconds(1000 * attempt));
     }
 
     dlq.Enqueue(($"{topic}.dlq", message, $"подписчик {subscriberUrl} не ответил после {maxAttempts} попыток"));

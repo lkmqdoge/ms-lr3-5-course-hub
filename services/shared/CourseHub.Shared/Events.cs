@@ -170,6 +170,7 @@ public static class EventsServiceCollectionExtensions
     public static IServiceCollection AddCourseHubEvents(this IServiceCollection services, IConfiguration configuration)
     {
         var busUrl = configuration["EventBus:Url"];
+        services.AddHttpClient(); // нужен OutboxDispatcher
         services.AddSingleton(new OutboxPublisher(busUrl));
         services.AddSingleton<IEventPublisher>(sp => sp.GetRequiredService<OutboxPublisher>());
         services.AddSingleton<ConsumedEventRegistry>();

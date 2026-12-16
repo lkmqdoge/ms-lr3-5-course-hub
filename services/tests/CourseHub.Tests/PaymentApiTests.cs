@@ -8,8 +8,30 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace CourseHub.Tests;
 
-public sealed class PaymentApiTests : IClassFixture<PaymentApiTests.Factory>
+/// <summary>
+/// Тесты payment-service: идемпотентность создания платежа по Idempotency-Key,
+/// публикация payment.completed / payment.failed, защита от дублей вебхуков.
+/// Каждый тест использует собственный фабрику/БД — состояние между тестами не разделяется.
+/// </summary>
+public sealed class PaymentApiTests : IDisposable
 {
+    private readonly Factory _factory = new();
+    private readonly HttpClient _client;
+    private readonly OutboxPublisher _publisher;
+    private readonly Guid _enrollmentId = Guid.NewGuid();
+
+    public PaymentApiTests()
+    {
+        _client = _factory.CreateClient();
+        _publisher = _factory.Publisher;
+    }
+
+    public void Dispose()
+    {
+        _client.Dispose();
+        _factory.Dispose();
+    }
+
     public sealed class Factory : WebApplicationFactory<CourseHub.Payment.Program>
     {
         public readonly OutboxPublisher Publisher = new(null);
@@ -27,45 +49,33 @@ public sealed class PaymentApiTests : IClassFixture<PaymentApiTests.Factory>
         }
     }
 
-    private readonly HttpClient _client;
-    private readonly OutboxPublisher _publisher;
-    private static readonly Guid EnrollmentId = Guid.NewGuid();
-
-    public PaymentApiTests(Factory factory)
-    {
-        _client = factory.CreateClient();
-        _publisher = factory.Publisher;
-    }
-
-    private Task<HttpResponseMessage> CreatePaymentAsync() =>
-        TestSupport.PostJsonAsync<object>(_client, "/internal/v1/payments", new
+    private Task<(HttpResponseMessage Response, PaymentDto? Body)> CreatePaymentAsync() =>
+        TestSupport.PostJsonAsync<PaymentDto>(_client, "/internal/v1/payments", new
         {
-            enrollmentId = EnrollmentId,
+            enrollmentId = _enrollmentId,
             studentId = Guid.NewGuid(),
             courseId = Guid.NewGuid(),
             amount = 4990m,
             currency = "RUB",
-        }, r => r.Headers.Add("Idempotency-Key", EnrollmentId.ToString())).ContinueWith(t => t.Result.Response);
+        }, r => r.Headers.Add("Idempotency-Key", _enrollmentId.ToString()));
 
     [Fact]
     public async Task Duplicate_idempotency_key_returns_same_payment()
     {
-        var first = await CreatePaymentAsync();
+        var (first, firstBody) = await CreatePaymentAsync();
         Assert.Equal(HttpStatusCode.Created, first.StatusCode);
 
-        var second = await CreatePaymentAsync();
+        var (second, secondBody) = await CreatePaymentAsync();
         Assert.Equal(HttpStatusCode.Created, second.StatusCode);
 
-        var firstBody = await first.Content.ReadFromJsonAsync<PaymentDto>(TestSupport.Web);
-        var secondBody = await second.Content.ReadFromJsonAsync<PaymentDto>(TestSupport.Web);
         Assert.Equal(firstBody!.Id, secondBody!.Id);
     }
 
     [Fact]
     public async Task Simulated_success_publishes_payment_completed_once()
     {
-        var created = await CreatePaymentAsync();
-        var payment = await created.Content.ReadFromJsonAsync<PaymentDto>(TestSupport.Web);
+        var (_, paymentBody) = await CreatePaymentAsync();
+        var payment = paymentBody!;
 
         var success = await _client.PostAsJsonAsync($"/internal/v1/payments/{payment!.Id}/simulate", new { result = "success" });
         Assert.Equal(HttpStatusCode.OK, success.StatusCode);
@@ -73,8 +83,8 @@ public sealed class PaymentApiTests : IClassFixture<PaymentApiTests.Factory>
         var completed = _publisher.Snapshot.Where(i => i.Envelope.EventType == "payment.completed").ToList();
         var message = Assert.Single(completed);
         Assert.Equal("payments", message.Topic);
-        Assert.Equal(EnrollmentId.ToString(), message.Key); // ключ партиционирования = enrollmentId
-        Assert.Equal(EnrollmentId.ToString(), message.Envelope.Payload.GetProperty("enrollmentId").GetString());
+        Assert.Equal(_enrollmentId.ToString(), message.Key); // ключ партиционирования = enrollmentId
+        Assert.Equal(_enrollmentId.ToString(), message.Envelope.Payload.GetProperty("enrollmentId").GetString());
 
         // Повтор (дубль вебхука по gatewayTransactionId) не публикует второе событие.
         await _client.PostAsJsonAsync($"/internal/v1/payments/{payment.Id}/simulate", new { result = "success" });
@@ -96,8 +106,8 @@ public sealed class PaymentApiTests : IClassFixture<PaymentApiTests.Factory>
     [Fact]
     public async Task Simulated_failure_publishes_payment_failed()
     {
-        var created = await CreatePaymentAsync();
-        var payment = await created.Content.ReadFromJsonAsync<PaymentDto>(TestSupport.Web);
+        var (_, paymentBody) = await CreatePaymentAsync();
+        var payment = paymentBody!;
         await _client.PostAsJsonAsync($"/internal/v1/payments/{payment!.Id}/simulate", new { result = "failure" });
 
         var failed = Assert.Single(_publisher.Snapshot.Where(i => i.Envelope.EventType == "payment.failed"));

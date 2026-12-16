@@ -46,9 +46,10 @@ app.MapFallback(async (HttpContext ctx) =>
     if (route is null)
         return ProblemJson.Create(ctx, 404, "Not Found", $"Нет маршрута для {path}");
 
+    // Сервисы слушают те же пути, что и Gateway (/api/v1/...), — пересылаем путь как есть.
     var target = new UriBuilder(route.Target)
     {
-        Path = path[route.Prefix.Length..] is { } remainder && remainder.Length > 0 ? remainder : "/",
+        Path = path,
         Query = ctx.Request.QueryString.Value,
     }.Uri;
 

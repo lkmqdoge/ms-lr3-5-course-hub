@@ -1,0 +1,11 @@
+bin/
+obj/
+.git/
+node_modules/
+*.db
+*.md
+postman/
+mocks/
+docs/
+scripts/
+services/tests/

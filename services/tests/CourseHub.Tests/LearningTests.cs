@@ -107,8 +107,9 @@ public sealed class LearningTests : IDisposable
         await _client.PostAsJsonAsync("/consume", TestSupport.Msg("enrollments", Guid.NewGuid().ToString(),
             "enrollment.activated", new { enrollmentId = Guid.NewGuid(), studentId = Student, courseId = CourseId, activatedAt = DateTimeOffset.UtcNow }), TestSupport.Web);
 
+        // Дважды завершаем один и тот же урок — событие публикуется только один раз.
         await TestSupport.PostJsonAsync<object>(_client, $"/api/v1/my/courses/{CourseId}/lessons/{Lesson1}/complete", new { }, r => r.Headers.Add("X-User-Id", Student));
-        await TestSupport.PostJsonAsync<object>(_client, $"/api/v1/my/courses/{CourseId}/lessons/{Lesson2}/complete", new { }, r => r.Headers.Add("X-User-Id", Student));
+        await TestSupport.PostJsonAsync<object>(_client, $"/api/v1/my/courses/{CourseId}/lessons/{Lesson1}/complete", new { }, r => r.Headers.Add("X-User-Id", Student));
 
         Assert.Equal(1, _publisher.Snapshot.Count(i => i.Envelope.EventType == "lesson.completed"));
         var (_, progress) = await TestSupport.GetJsonAsync<ProgressDto>(_client,

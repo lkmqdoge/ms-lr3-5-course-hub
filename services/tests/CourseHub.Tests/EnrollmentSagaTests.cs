@@ -61,7 +61,7 @@ public sealed class EnrollmentSagaTests : IDisposable
         if (File.Exists(_dbPath)) File.Delete(_dbPath);
     }
 
-    private static Action<HttpRequestMessage> Headers(Guid idempotencyKey, string student = "student-1") => r =>
+    private static Action<HttpRequestMessage> Headers(Guid idempotencyKey, string student = "11111111-1111-4111-8111-111111111111") => r =>
     {
         r.Headers.Add("Idempotency-Key", idempotencyKey.ToString());
         r.Headers.Add("X-User-Id", student);
@@ -79,7 +79,9 @@ public sealed class EnrollmentSagaTests : IDisposable
 
         // Синхронные взаимодействия зафиксированы: вызовы catalog и payment.
         Assert.Contains(_catalogHandler.Requests, r => r.RequestUri!.PathAndQuery.EndsWith($"/internal/v1/courses/{CourseId}"));
-        Assert.Contains(_paymentHandler.Requests, r => r.RequestUri!.PathAndQuery.EndsWith("/internal/v1/payments"));
+        var paymentRequest = Assert.Single(_paymentHandler.Requests, r => r.RequestUri!.PathAndQuery.EndsWith("/internal/v1/payments"));
+        // Идемпотентность создания платежа: ключ = enrollmentId.
+        Assert.Equal(body.Id.ToString(), Assert.Single(paymentRequest.Headers.GetValues("Idempotency-Key")));
     }
 
     [Fact]

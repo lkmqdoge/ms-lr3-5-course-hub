@@ -1,0 +1,229 @@
+{
+  "info": {
+    "name": "CourseHub LR4 — микросервисы",
+    "description": "Демо-коллекция: happy path покупки курса, идемпотентность, сбой оплаты, возврат. Базовый URL — {{gateway}} (API Gateway, единственная точка входа). Идентичность передаётся заголовком X-User-Id (uuid, мок JWT).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "gateway", "value": "http://localhost:8088" },
+    { "key": "payment", "value": "http://localhost:8083" },
+    { "key": "notification", "value": "http://localhost:8086" },
+    { "key": "bus", "value": "http://localhost:8090" },
+    { "key": "courseId", "value": "c1a7e5f2-3b64-4d0e-9a11-6f2d8b0c7e31" },
+    { "key": "student1", "value": "5b0e8d3a-92c1-4f67-a8d4-3c7e1f2b9a06" },
+    { "key": "student2", "value": "6b0e8d3a-92c1-4f67-a8d4-3c7e1f2b9a07" },
+    { "key": "student4", "value": "8b0e8d3a-92c1-4f67-a8d4-3c7e1f2b9a09" },
+    { "key": "idempotencyKey", "value": "9f0c1a2b-0000-4000-8000-000000000001" },
+    { "key": "enrollmentId", "value": "" },
+    { "key": "paymentId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "0. Каталог (публично, без авторизации)",
+      "request": { "method": "GET", "url": "{{gateway}}/api/v1/courses" }
+    },
+    {
+      "name": "1. Happy path: создать зачисление (Idempotency-Key)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "const body = pm.response.json();",
+              "pm.test('201 PENDING_PAYMENT', () => { pm.response.to.have.status(201); pm.expect(body.status).to.eql('PENDING_PAYMENT'); });",
+              "pm.collectionVariables.set('enrollmentId', body.id);",
+              "if (body.paymentUrl) pm.collectionVariables.set('paymentId', body.paymentUrl.split('/').pop());"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "X-User-Id", "value": "{{student1}}" },
+          { "key": "Idempotency-Key", "value": "{{idempotencyKey}}" }
+        ],
+        "url": "{{gateway}}/api/v1/enrollments",
+        "body": { "mode": "raw", "raw": "{ \"courseId\": \"{{courseId}}\" }" }
+      }
+    },
+    {
+      "name": "2. Повтор с тем же Idempotency-Key → то же зачисление",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "const body = pm.response.json();",
+              "pm.test('тот же id', () => pm.expect(body.id).to.eql(pm.collectionVariables.get('enrollmentId')));"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "X-User-Id", "value": "{{student1}}" },
+          { "key": "Idempotency-Key", "value": "{{idempotencyKey}}" }
+        ],
+        "url": "{{gateway}}/api/v1/enrollments",
+        "body": { "mode": "raw", "raw": "{ \"courseId\": \"{{courseId}}\" }" }
+      }
+    },
+    {
+      "name": "3. Мок-вебхук шлюза: оплата прошла (CHARGE SUCCEEDED)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": "{{payment}}/webhooks/payment-gateway",
+        "body": {
+          "mode": "raw",
+          "raw": "{ \"gatewayTransactionId\": \"gw-tx-demo-1\", \"operation\": \"CHARGE\", \"status\": \"SUCCEEDED\", \"paymentId\": \"{{paymentId}}\", \"amount\": 4990, \"currency\": \"RUB\" }"
+        }
+      }
+    },
+    {
+      "name": "4. Статус зачисления → ACTIVE",
+      "event": [
+        {
+          "listen": "test",
+          "script": { "exec": ["pm.test('ACTIVE', () => pm.expect(pm.response.json().status).to.eql('ACTIVE'));"] }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "X-User-Id", "value": "{{student1}}" }],
+        "url": "{{gateway}}/api/v1/enrollments/{{enrollmentId}}"
+      }
+    },
+    {
+      "name": "5. Сбой: создать зачисление (student2)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "const body = pm.response.json();",
+              "pm.collectionVariables.set('enrollmentId2', body.id);",
+              "pm.collectionVariables.set('paymentId2', (body.paymentUrl || '').split('/').pop());"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "X-User-Id", "value": "{{student2}}" },
+          { "key": "Idempotency-Key", "value": "9f0c1a2b-0000-4000-8000-000000000002" }
+        ],
+        "url": "{{gateway}}/api/v1/enrollments",
+        "body": { "mode": "raw", "raw": "{ \"courseId\": \"{{courseId}}\" }" }
+      }
+    },
+    {
+      "name": "6. Сбой: вебхук CHARGE FAILED → компенсация (CANCELLED)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": "{{payment}}/webhooks/payment-gateway",
+        "body": {
+          "mode": "raw",
+          "raw": "{ \"gatewayTransactionId\": \"gw-tx-demo-2\", \"operation\": \"CHARGE\", \"status\": \"FAILED\", \"paymentId\": \"{{paymentId2}}\", \"amount\": 4990, \"currency\": \"RUB\" }"
+        }
+      }
+    },
+    {
+      "name": "7. Проверка: зачисление student2 CANCELLED",
+      "event": [
+        {
+          "listen": "test",
+          "script": { "exec": ["pm.test('CANCELLED', () => pm.expect(pm.response.json().status).to.eql('CANCELLED'));"] }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "X-User-Id", "value": "{{student2}}" }],
+        "url": "{{gateway}}/api/v1/enrollments/{{enrollmentId2}}"
+      }
+    },
+    {
+      "name": "8. Покупка COURSE2 (student4) для сценария возврата",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "const body = pm.response.json();",
+              "pm.collectionVariables.set('enrollmentId4', body.id);",
+              "pm.collectionVariables.set('paymentId4', (body.paymentUrl || '').split('/').pop());"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "X-User-Id", "value": "{{student4}}" },
+          { "key": "Idempotency-Key", "value": "9f0c1a2b-0000-4000-8000-000000000004" }
+        ],
+        "url": "{{gateway}}/api/v1/enrollments",
+        "body": { "mode": "raw", "raw": "{ \"courseId\": \"d2b8f6a3-4c75-4e1f-8b22-7a3e9c1d8f42\" }" }
+      }
+    },
+    {
+      "name": "9. Оплата COURSE2 (student4)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": "{{payment}}/webhooks/payment-gateway",
+        "body": {
+          "mode": "raw",
+          "raw": "{ \"gatewayTransactionId\": \"gw-tx-demo-3\", \"operation\": \"CHARGE\", \"status\": \"SUCCEEDED\", \"paymentId\": \"{{paymentId4}}\", \"amount\": 7990, \"currency\": \"RUB\" }"
+        }
+      }
+    },
+    {
+      "name": "10. Возврат (refund) → REFUND_PENDING → REFUNDED",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "X-User-Id", "value": "{{student4}}" },
+          { "key": "Idempotency-Key", "value": "9f0c1a2b-0000-4000-8000-000000000005" }
+        ],
+        "url": "{{gateway}}/api/v1/enrollments/{{enrollmentId4}}/refund",
+        "body": { "mode": "raw", "raw": "{ \"reason\": \"Курс не подошёл\" }" }
+      }
+    },
+    {
+      "name": "11. Доступ отозван после возврата (подождать ~2 с)",
+      "event": [
+        {
+          "listen": "test",
+          "script": { "exec": ["pm.test('403 после REFUNDED', () => pm.response.to.have.status(403));"] }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "X-User-Id", "value": "{{student4}}" }],
+        "url": "{{gateway}}/api/v1/my/courses/d2b8f6a3-4c75-4e1f-8b22-7a3e9c1d8f42/progress"
+      }
+    },
+    {
+      "name": "12. Письма notification-service",
+      "request": { "method": "GET", "url": "{{notification}}/internal/v1/messages" }
+    },
+    {
+      "name": "13. События брокера по топикам",
+      "request": { "method": "GET", "url": "{{bus}}/events" }
+    },
+    {
+      "name": "14. DLQ брокера (должна быть пуста)",
+      "request": { "method": "GET", "url": "{{bus}}/dlq" }
+    }
+  ]
+}

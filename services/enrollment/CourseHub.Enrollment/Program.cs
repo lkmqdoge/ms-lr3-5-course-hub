@@ -64,6 +64,10 @@ app.MapGet("/api/v1/enrollments/{id:guid}", (Guid id, HttpContext ctx) =>
 app.MapPost("/api/v1/enrollments", async (HttpContext ctx, IHttpClientFactory http, IEventPublisher events, ILogger<Program> logger, CancellationToken ct) =>
 {
     if (ctx.GetUserId() is not { } studentId) return ctx.Unauthorized("Требуется заголовок X-User-Id");
+    // Контракт payment требует studentId в формате uuid (sub из JWT) — проверяем сразу,
+    // чтобы не валить сагу на шаге создания платежа из-за некорректной идентичности.
+    if (!Guid.TryParse(studentId, out _))
+        return ctx.BadRequest("X-User-Id должен быть UUID пользователя (sub из JWT)");
 
     if (!ctx.Request.Headers.TryGetValue("Idempotency-Key", out var keyHeader) ||
         !Guid.TryParse(keyHeader, out var idempotencyKey))
@@ -127,14 +131,20 @@ app.MapPost("/api/v1/enrollments", async (HttpContext ctx, IHttpClientFactory ht
     try
     {
         var paymentClient = http.CreateClient("payment");
-        var response = await paymentClient.PostAsJsonAsync("/internal/v1/payments", new
+        // Идемпотентность создания платежа: ключ = enrollmentId (контракт payment-service).
+        using var paymentRequest = new HttpRequestMessage(HttpMethod.Post, "/internal/v1/payments")
         {
-            enrollmentId = enrollment.Id,
-            studentId,
-            courseId = enrollment.CourseId,
-            amount = enrollment.Price,
-            currency = enrollment.Currency,
-        }, ctx.RequestAborted);
+            Content = JsonContent.Create(new
+            {
+                enrollmentId = enrollment.Id,
+                studentId,
+                courseId = enrollment.CourseId,
+                amount = enrollment.Price,
+                currency = enrollment.Currency,
+            }),
+        };
+        paymentRequest.Headers.Add("Idempotency-Key", enrollment.Id.ToString());
+        var response = await paymentClient.SendAsync(paymentRequest, ctx.RequestAborted);
 
         if (response.IsSuccessStatusCode)
         {
@@ -183,7 +193,7 @@ app.MapPost("/api/v1/enrollments/{id:guid}/refund", async (Guid id, HttpContext 
 
     store.UpdateStatus(id, EnrollmentStatus.REFUND_PENDING);
 
-    await events.PublishAsync("payment-commands", enrollment.Id.ToString(), "payment.refund.requested", new
+    await events.PublishAsync("payment_commands", enrollment.Id.ToString(), "payment.refund.requested", new
     {
         enrollmentId = enrollment.Id,
         paymentId = enrollment.PaymentId,
@@ -202,7 +212,7 @@ app.MapPost("/api/v1/enrollments/{id:guid}/refund", async (Guid id, HttpContext 
 });
 
 // ---------------------------------------------------------------------------
-// Подписка на события (топики payments / payment-commands приходят сюда)
+// Подписка на события (топики payments / payment_commands приходят сюда)
 // ---------------------------------------------------------------------------
 
 app.MapPost("/consume", async (BusMessage message, ConsumedEventRegistry seen, IEventPublisher events, ILogger<Program> logger, CancellationToken ct) =>
@@ -229,7 +239,7 @@ app.MapPost("/consume", async (BusMessage message, ConsumedEventRegistry seen, I
                 {
                     // Сбой 3 саги: оплата пришла после истечения — доступ не выдаём, делаем возврат.
                     store.UpdateStatus(eid1, EnrollmentStatus.EXPIRED);
-                    await events.PublishAsync("payment-commands", enrollmentId, "payment.refund.requested", new
+                    await events.PublishAsync("payment_commands", enrollmentId, "payment.refund.requested", new
                     {
                         enrollmentId = eid1,
                         paymentId = enrollment.PaymentId,
@@ -304,7 +314,7 @@ _ = Task.Run(async () =>
             app.Logger.LogInformation("{EnrollmentId}: PENDING_PAYMENT → EXPIRED (таймаут), команда payment.cancel.requested",
                 enrollment.Id);
             await app.Services.GetRequiredService<IEventPublisher>().PublishAsync(
-                "payment-commands", enrollment.Id.ToString(), "payment.cancel.requested", new
+                "payment_commands", enrollment.Id.ToString(), "payment.cancel.requested", new
                 {
                     enrollmentId = enrollment.Id,
                     paymentId = enrollment.PaymentId,

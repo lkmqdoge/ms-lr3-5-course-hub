@@ -1,6 +1,7 @@
 # CourseHub: микросервисная платформа онлайн-курсов
 
 Лабораторная работа №3. Декомпозиция и проектирование микросервисной системы.
+Лабораторная работа №4. Реализация микросервисов (см. [раздел 8](#8-лабораторная-работа-4-реализация-микросервисов)).
 
 ## Содержание
 
@@ -11,6 +12,7 @@
 5. [Схемы взаимодействий](#5-схемы-взаимодействий)
 6. [Перечень событий](#6-перечень-событий)
 7. [Контракты API](#7-контракты-api)
+8. [Лабораторная работа №4: реализация микросервисов](#8-лабораторная-работа-4-реализация-микросервисов)
 
 ---
 
@@ -472,13 +474,99 @@ project/
 ├── docs/
 │   ├── architecture.drawio
 │   ├── architecture.png
-│   └── sequence-*.png
-└── api/
-    ├── catalog-service.yaml
-    ├── enrollment-service.yaml
-    ├── payment-service.yaml
-    ├── learning-service.yaml
-    ├── assessment-service.yaml
-    ├── media-service.yaml
-    └── notification-service.yaml
+│   ├── sequence-*.png
+│   └── demo-scenarios.md      (ЛР4: описание проверенных сценариев)
+├── api/
+│   ├── catalog-service.yaml
+│   ├── enrollment-service.yaml
+│   ├── payment-service.yaml
+│   ├── learning-service.yaml
+│   ├── assessment-service.yaml
+│   ├── media-service.yaml
+│   └── notification-service.yaml
+├── services/                   (ЛР4: исходный код сервисов и тестов)
+├── mocks/                      (ЛР4: описание моков и заглушек)
+├── postman/                    (ЛР4: коллекция для демонстрации)
+├── scripts/demo.sh             (ЛР4: автоматический прогон сценариев)
+├── Dockerfile
+└── docker-compose.yml
 ```
+
+---
+
+## 8. Лабораторная работа 4: реализация микросервисов
+
+### 8.1. Выбор стека
+
+Основной язык — **C# / ASP.NET Core (Minimal API), .NET 10**:
+
+- Minimal API позволяет описать HTTP-контракт лаконично и типобезопасно, без контроллеров;
+- встроенный DI, `IHttpClientFactory`, логирование и конфигурация покрывают потребности сервисов без лишних зависимостей;
+- `System.Text.Json` + RFC 9457 Problem Details — единая сериализация и модель ошибок «из коробки»;
+- один стек упрощает запуск и проверку, при этом каждый сервис — отдельный процесс со своим хранилищем (границы микросервисов соблюдены).
+
+Хранилища: **SQLite** (Microsoft.Data.Sqlite) для enrollment и payment — состояние саги и денег
+должно переживать перезапуск; **in-memory** для catalog, learning, media, notification.
+Брокер сообщений — собственный **event-bus** (in-memory мок в стиле Kafka: топики, ключи
+партиционирования, HTTP-подписчики, retry, DLQ).
+
+### 8.2. Реализованные сервисы
+
+| Сервис | Порт | Хранилище | Синхронное | Асинхронное |
+|---|---|---|---|---|
+| **gateway** | 8088→8080 | — | маршрутизация, мок-JWT, блокировка `/internal/**` | — |
+| **catalog** | 8081 | in-memory | `GET /api/v1/courses`, `GET /internal/v1/courses/{id}` | потребляет `media.ready` |
+| **enrollment** | 8082 | SQLite | **оркестратор саги**: catalog (проверка/цена) → payment (создание) | потребляет `payment.*`, TTL-истечение, возвраты |
+| **payment** | 8083 | SQLite | `POST /internal/v1/payments` (Idempotency-Key), вебхук шлюза | потребляет `payment_commands`, публикует `payment.*` |
+| **learning** | 8084 | in-memory | `GET /internal/v1/media/{id}/playback-url` (media) | потребляет `enrollment.*`, `course.published`, `lesson/course.completed` |
+| **media** | 8085 | in-memory | — | фоновое «транскодирование» → `media.ready` |
+| **notification** | 8086 | in-memory | `GET /internal/v1/messages` (отладка) | потребляет все события → письма |
+| **event-bus** | 8090 | in-memory | — | мок-брокер: `/publish`, `/events`, `/dlq`, retry 5×, DLQ |
+
+assessment-service не реализован (не входит в минимальные 4 сервиса); его сценарий
+покрыт заглушкой `testsPassed` в learning.
+
+Синхронных взаимодействий — 3+: enrollment→catalog, enrollment→payment, learning→media.
+Асинхронных — 2+: все события через event-bus (публикация через outbox-паттерн,
+идемпотентное потребление по `eventId`).
+
+### 8.3. Что через моки, а что реально
+
+| Реально | Мок |
+|---|---|
+| 6 бизнес-сервисов, gateway, их хранилища, сага, outbox, retry | брокер (event-bus in-memory вместо Kafka) |
+| идемпотентность (Idempotency-Key + SQLite), Problem Details, TTL-истечение | платёжный шлюз (вебхук + `/simulate`) |
+| потребление событий с дедупликацией | object storage (фиктивный presigned URL) |
+| unit- и интеграционные тесты (16, `dotnet test`) | Keycloak (заголовки X-User-Id/X-User-Role вместо JWT) |
+
+### 8.4. Запуск
+
+```bash
+# Вариант 1 — Docker Compose (рекомендуется):
+docker compose up --build
+# Gateway: http://localhost:8088, брокер: http://localhost:8090
+
+# Демо всех сценариев:
+GATEWAY_URL=http://localhost:8088 bash scripts/demo.sh
+
+# Вариант 2 — локально без Docker (по сервису):
+dotnet run --project services/event-bus/CourseHub.EventBus
+dotnet run --project services/catalog/CourseHub.Catalog
+dotnet run --project services/enrollment/CourseHub.Enrollment   # и т.д.
+
+# Тесты:
+dotnet test services/tests/CourseHub.Tests/CourseHub.Tests.csproj
+```
+
+Порты service discovery берутся из `appsettings.json` каждого сервиса и
+переопределяются переменными окружения в `docker-compose.yml` (имена контейнеров
+в docker-сети). Пример демонстрации через Postman: `postman/CourseHub.postman_collection.json`.
+
+### 8.5. Сценарии
+
+Описание проверенных сценариев (happy path, сбой оплаты → CANCELLED,
+черновик → 404, возврат → REFUNDED с отзывом доступа) — в
+[docs/demo-scenarios.md](docs/demo-scenarios.md). Сага покупки соответствует
+разделу 5.3–5.5: компенсации — `CANCELLED` при отказе оплаты, `EXPIRED` +
+`payment.cancel.requested` по TTL, `REFUND_PENDING → REFUNDED` + отзыв доступа
+learning при возврате.

@@ -105,20 +105,28 @@ app.MapPost("/internal/v1/payments/{id:guid}/simulate", async (Guid id, Simulate
     var payment = store.Get(id);
     if (payment is null) return Results.NotFound();
 
-    var (operation, status) = request.Result?.ToLowerInvariant() switch
+    GatewayOperation operation;
+    GatewayStatus status;
+    switch (request.Result?.ToLowerInvariant())
     {
-        "success" => (GatewayOperation.CHARGE, GatewayStatus.SUCCEEDED),
-        "failure" => (GatewayOperation.CHARGE, GatewayStatus.FAILED),
-        _ => default,
-    };
-    if (operation == default) return Results.BadRequest(new { error = "result должен быть success или failure" });
+        case "success":
+            operation = GatewayOperation.CHARGE;
+            status = GatewayStatus.SUCCEEDED;
+            break;
+        case "failure":
+            operation = GatewayOperation.CHARGE;
+            status = GatewayStatus.FAILED;
+            break;
+        default:
+            return Results.BadRequest(new { error = "result должен быть success или failure" });
+    }
 
     await ProcessGatewayResultAsync(payment, operation, status, logger, events, ct);
     return Results.Ok(store.Get(id)!.ToDto(gatewayPublicUrl));
 });
 
 // ---------------------------------------------------------------------------
-// Команды из enrollment (топик payment-commands)
+// Команды из enrollment (топик payment_commands)
 // ---------------------------------------------------------------------------
 
 app.MapPost("/consume", async (BusMessage message, IEventPublisher events, ILogger<Program> logger, CancellationToken ct) =>
