@@ -1,0 +1,158 @@
+# ============================================================================
+# CD: публикация Docker-образов в GitHub Container Registry (GHCR) и
+# smoke-деплой всей системы через Docker Compose прямо на раннере.
+#
+# Запуск: push в main (после успешного CI).
+# Этапы:
+#   1) build-test   — сборка + тесты (гейт качества перед публикацией).
+#   2) publish      — матрица: docker push ghcr.io/<repo>/<service>:sha,latest
+#   3) smoke-deploy — docker compose up, прогон scripts/demo.sh, compose down.
+#
+# Секреты: используется только встроенный GITHUB_TOKEN (автоматически
+# выдаваемый раннеру токен с правом packages:write) — никаких секретов
+# в коде репозитория нет и вручную настраивать ничего не требуется.
+# ============================================================================
+name: CD
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  # --- Гейт: тот же build+test, что в CI ------------------------------------
+  build-test:
+    name: Build & Test (.NET 10)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore CourseHub.slnx
+
+      - name: Build
+        run: dotnet build CourseHub.slnx -c Release --no-restore
+
+      - name: Test
+        run: dotnet test services/tests/CourseHub.Tests/CourseHub.Tests.csproj -c Release --no-build
+
+  # --- Этап publish: образ каждого сервиса -> GHCR ---------------------------
+  publish:
+    name: Publish ${{ matrix.service }} -> GHCR
+    needs: build-test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { service: event-bus,    project: CourseHub.EventBus }
+          - { service: catalog,      project: CourseHub.Catalog }
+          - { service: enrollment,   project: CourseHub.Enrollment }
+          - { service: learning,     project: CourseHub.Learning }
+          - { service: media,        project: CourseHub.Media }
+          - { service: notification, project: CourseHub.Notification }
+          - { service: payment,      project: CourseHub.Payment }
+          - { service: gateway,      project: CourseHub.Gateway }
+    steps:
+      - uses: actions/checkout@v4
+
+      # GHCR требует image в нижнем регистре: ghcr.io/<owner>/<repo>/<service>
+      - name: Compute image name (lowercase)
+        id: image
+        run: |
+          REPO="${GITHUB_REPOSITORY,,}"
+          echo "name=${REGISTRY}/${REPO}/${{ matrix.service }}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            SERVICE_DIR=${{ matrix.service }}
+            PROJECT=${{ matrix.project }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  # --- Этап deploy (smoke): поднимаем весь стек на раннере и гоняем демо -----
+  smoke-deploy:
+    name: Smoke deploy (Docker Compose on runner)
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and start stack
+        run: docker compose up -d --build
+
+      - name: Wait for services to become healthy
+        run: |
+          for i in $(seq 1 60); do
+            unhealthy=$(docker compose ps --format json \
+              | jq -s '[.[] | select(.Health != null and .Health != "" and .Health != "healthy")] | length')
+            if [ "$unhealthy" = "0" ]; then
+              echo "All services healthy"; docker compose ps; exit 0
+            fi
+            echo "waiting: $unhealthy service(s) not healthy yet ($i/60)"; sleep 5
+          done
+          docker compose logs --tail=50
+          docker compose ps -a
+          exit 1
+
+      - name: Run demo scenarios
+        env:
+          GATEWAY_URL: http://localhost:8088
+          BUS_URL: http://localhost:8090
+        run: bash scripts/demo.sh
+
+      - name: Collect logs on failure
+        if: failure()
+        run: docker compose logs --tail=100
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v --remove-orphans

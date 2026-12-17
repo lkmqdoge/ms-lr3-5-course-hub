@@ -1,0 +1,97 @@
+# ============================================================================
+# CI: сборка, unit-тесты и проверка сборки Docker-образов всех сервисов.
+#
+# Запуск: push в main и все Pull Request'ы.
+# Этапы:
+#   1) build-test   — restore + build + dotnet test (единый тестовый проект).
+#   2) docker-build — матрица по 8 сервисам, docker buildx с кэшем GHA.
+# Секретов не требует: публикуются только локальные (не push) образы.
+# ============================================================================
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # --- Этап build: компиляция решения ---------------------------------------
+  build-test:
+    name: Build & Test (.NET 10)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # Кэш NuGet-пакетов: ускоряет restore при повторных прогонах.
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore CourseHub.slnx
+
+      - name: Build
+        run: dotnet build CourseHub.slnx -c Release --no-restore
+
+      # --- Этап test: unit- и интеграционные тесты (16 шт.) ------------------
+      - name: Test
+        run: >
+          dotnet test services/tests/CourseHub.Tests/CourseHub.Tests.csproj
+          -c Release --no-build
+          --logger "trx;LogFileName=results.trx"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: services/tests/CourseHub.Tests/TestResults/results.trx
+          if-no-files-found: ignore
+
+  # --- Этап package (проверка): Docker-образ каждого сервиса ----------------
+  docker-build:
+    name: Docker build ${{ matrix.service }}
+    needs: build-test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { service: event-bus,    project: CourseHub.EventBus }
+          - { service: catalog,      project: CourseHub.Catalog }
+          - { service: enrollment,   project: CourseHub.Enrollment }
+          - { service: learning,     project: CourseHub.Learning }
+          - { service: media,        project: CourseHub.Media }
+          - { service: notification, project: CourseHub.Notification }
+          - { service: payment,      project: CourseHub.Payment }
+          - { service: gateway,      project: CourseHub.Gateway }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Кэш слоёв Docker в GitHub Actions Cache — повторные сборки быстрее.
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: coursehub/${{ matrix.service }}:ci
+          build-args: |
+            SERVICE_DIR=${{ matrix.service }}
+            PROJECT=${{ matrix.project }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}

@@ -1,7 +1,11 @@
 # CourseHub: микросервисная платформа онлайн-курсов
 
+[![CI](https://github.com/lkmqdoge/ms-lr3-5-course-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/lkmqdoge/ms-lr3-5-course-hub/actions/workflows/ci.yml)
+[![CD](https://github.com/lkmqdoge/ms-lr3-5-course-hub/actions/workflows/cd.yml/badge.svg)](https://github.com/lkmqdoge/ms-lr3-5-course-hub/actions/workflows/cd.yml)
+
 Лабораторная работа №3. Декомпозиция и проектирование микросервисной системы.
 Лабораторная работа №4. Реализация микросервисов (см. [раздел 8](#8-лабораторная-работа-4-реализация-микросервисов)).
+Лабораторная работа №5. CI/CD (см. [раздел 9](#9-лабораторная-работа-5-cicd) и [docs/cicd.md](docs/cicd.md)).
 
 ## Содержание
 
@@ -13,6 +17,7 @@
 6. [Перечень событий](#6-перечень-событий)
 7. [Контракты API](#7-контракты-api)
 8. [Лабораторная работа №4: реализация микросервисов](#8-лабораторная-работа-4-реализация-микросервисов)
+9. [Лабораторная работа №5: CI/CD](#9-лабораторная-работа-5-cicd)
 
 ---
 
@@ -570,3 +575,47 @@ dotnet test services/tests/CourseHub.Tests/CourseHub.Tests.csproj
 разделу 5.3–5.5: компенсации — `CANCELLED` при отказе оплаты, `EXPIRED` +
 `payment.cancel.requested` по TTL, `REFUND_PENDING → REFUNDED` + отзыв доступа
 learning при возврате.
+
+---
+
+## 9. Лабораторная работа 5: CI/CD
+
+CI/CD реализован на GitHub Actions — пайплайны описаны в
+`.github/workflows/` (конфигурация версионируется вместе с кодом), подробное
+описание — в [docs/cicd.md](docs/cicd.md).
+
+**Статус пайплайнов** (бейджи в начале README):
+[CI](https://github.com/lkmqdoge/ms-lr3-5-course-hub/actions/workflows/ci.yml) —
+build + test + docker build; [CD](https://github.com/lkmqdoge/ms-lr3-5-course-hub/actions/workflows/cd.yml) —
+публикация образов + smoke-деплой.
+
+### Что делает пайплайн на каждом этапе
+
+| Этап | Workflow | Джобы | Что происходит |
+|---|---|---|---|
+| Build | CI и CD | `build-test` | `dotnet restore` → `dotnet build -c Release` (кэш NuGet) |
+| Test | CI и CD | `build-test` | `dotnet test` — 16 unit/интеграционных тестов, TRX-отчёт в артефактах; падение теста блокирует всё дальнейшее |
+| Package | CI | `docker-build` | матрица из 8 сервисов: `docker build` каждого образа (кэш слоёв Buildx/GHA) |
+| Publish | CD | `publish` | матрица из 8 сервисов: `docker push` в GitHub Container Registry (`ghcr.io/lkmqdoge/ms-lr3-5-course-hub/<service>:sha-…, :latest`) |
+| Deploy (smoke) | CD | `smoke-deploy` | `docker compose up` всего стека на раннере, ожидание healthcheck'ов, прогон `scripts/demo.sh`, затем `compose down -v` |
+
+Запуск: CI — автоматически на каждый push в `main` и на каждый Pull Request;
+CD — на каждый push в `main` (после зелёного build+test). Секретов в коде нет:
+публикация в GHCR идёт под встроенным `secrets.GITHUB_TOKEN`.
+
+### Как проверить работу пайплайна
+
+* **Удалённо**: вкладка [Actions](https://github.com/lkmqdoge/ms-lr3-5-course-hub/actions)
+  — логи успешных прогонов (CI на PR/push, CD после merge в `main`); для
+  неуспешного прогона достаточно закоммитить падающий тест — пайплайн
+  остановится на этапе Test и не пропустит сборку образов в реестр.
+* **Локально** (те же шаги, что выполняет CI):
+  ```bash
+  dotnet restore CourseHub.slnx
+  dotnet build CourseHub.slnx -c Release
+  dotnet test services/tests/CourseHub.Tests/CourseHub.Tests.csproj
+  # сборка образа одного сервиса (то же, что docker-build matrix):
+  docker build --build-arg SERVICE_DIR=catalog --build-arg PROJECT=CourseHub.Catalog .
+  # smoke-деплой (то же, что job smoke-deploy):
+  docker compose up -d --build && GATEWAY_URL=http://localhost:8088 bash scripts/demo.sh && docker compose down -v
+  ```
