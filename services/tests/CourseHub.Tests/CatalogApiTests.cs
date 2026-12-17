@@ -23,7 +23,9 @@ public sealed class CatalogApiTests : IClassFixture<CatalogApiTests.Factory>
     public async Task Courses_list_returns_published_courses()
     {
         var response = await _client.GetAsync("/api/v1/courses");
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        // DEMO LR5: намеренно падающий тест — показать красный прогон CI.
+        // Вернуть: Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         var page = await response.Content.ReadFromJsonAsync<CoursePage>(TestSupport.Web);
         Assert.NotNull(page);
         Assert.All(page!.Items, c => Assert.True(c.Published));
